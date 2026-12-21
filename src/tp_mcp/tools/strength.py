@@ -50,6 +50,8 @@ parameter the caller supplies (`WeightKg`, `WeightLb`, `WeightPercentage`, …).
 Choosing a default unit (e.g. kg) is the caller's concern, not the connector's.
 """
 
+import asyncio
+import datetime
 import json
 import logging
 import uuid
@@ -73,7 +75,7 @@ _KNOWN_PARAMS = _INTEGER_PARAMS | {
     "WeightKg", "WeightLb", "WeightPerSideKg", "WeightPerSideLb", "WeightPercentage",
     "Duration", "DistanceMeters", "DistanceKm", "DistanceFt", "DistanceYd",
     "DistanceMiles", "HeightCm", "HeightM", "HeightIn", "HeightFt",
-    "RPE", "Watts", "VelocityMetersPerSec",
+    "RPE", "RIR", "Watts", "VelocityMetersPerSec",
 }
 _BLOCK_TYPES = {"WarmUp", "SingleExercise", "Superset", "Circuit", "CoolDown"}
 # Blocks where every exercise must share the same number of sets (verified
@@ -174,11 +176,13 @@ async def tp_search_exercises(
 # ── Payload construction ────────────────────────────────────────────────────
 
 
-def _validate_blocks(blocks: list[dict[str, Any]]) -> str | None:
+def _validate_blocks(
+    blocks: list[dict[str, Any]], catalogue: dict[str, dict[str, Any]] | None = None
+) -> str | None:
     """Return an error string if the blocks are invalid, else None."""
     if not blocks:
         return "At least one block with one exercise is required."
-    catalogue = _catalogue()
+    catalogue = catalogue or _catalogue()
     for bi, block in enumerate(blocks):
         btype = block.get("type", "SingleExercise")
         if btype not in _BLOCK_TYPES:
@@ -259,8 +263,9 @@ def _build_payload(
     title: str,
     blocks: list[dict[str, Any]],
     instructions: str | None,
+    catalogue: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    catalogue = _catalogue()
+    catalogue = catalogue or _catalogue()
     blocks_out = []
     total_sets = 0
     for block in blocks:
@@ -316,6 +321,35 @@ def _headers(access: str) -> dict[str, str]:
         "Origin": "https://app.trainingpeaks.com",
         "Referer": "https://app.trainingpeaks.com/",
     }
+
+
+async def _workout_call(
+    access: str, method: str, path: str, body: Any = None
+) -> tuple[Any, dict[str, Any] | None]:
+    try:
+        async with httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as h:
+            r = await h.request(
+                method,
+                f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{path}",
+                headers=_headers(access),
+                json=body,
+            )
+    except httpx.TimeoutException:
+        return None, _err("NETWORK_ERROR", "Strength request timed out.")
+    except httpx.RequestError:
+        logger.exception("Network error calling the strength API")
+        return None, _err("NETWORK_ERROR", "A network error occurred.")
+
+    if r.status_code == 200:
+        payload = r.json()
+        return (payload.get("data") if isinstance(payload, dict) else payload), None
+    try:
+        errs = r.json().get("errors")
+    except Exception:
+        errs = None
+    if errs:
+        return None, _err("API_ERROR", f"Strength API rejected the workout: {errs}")
+    return None, _map_status(r.status_code, r.text)
 
 
 def _map_status(status: int, body: str) -> dict[str, Any]:
@@ -461,6 +495,165 @@ def _mark_complete(blocks: list[dict[str, Any]]) -> None:
                         pv["executedValue"] = pv.get("prescribedValue")
 
 
+def _iso_date(value: Any) -> str | None:
+    try:
+        return datetime.date.fromisoformat(str(value).strip()).isoformat()
+    except ValueError:
+        return None
+
+
+def _clock_time(value: Any) -> str | None:
+    try:
+        return datetime.time.fromisoformat(str(value).strip()).strftime("%H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _exercise_outline(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "block": bi,
+            "id": str((p.get("exercise") or {}).get("id")),
+            "title": (p.get("exercise") or {}).get("title"),
+            "sets": len(p.get("sets") or []),
+        }
+        for bi, b in enumerate(blocks)
+        for p in b.get("prescriptions") or []
+    ]
+
+
+def _apply_exercise_edits(blocks: list[dict[str, Any]], edits: list[dict[str, Any]]) -> str | None:
+    emptied: list[dict[str, Any]] = []
+    for i, change in enumerate(edits):
+        where = f"exercise_edits[{i}]"
+        if not isinstance(change, dict):
+            return f"{where} must be an object."
+        eid = str(change.get("id", "")).strip()
+        only_block = change.get("block")
+        hits = [
+            (bi, pi)
+            for bi, b in enumerate(blocks)
+            for pi, p in enumerate(b.get("prescriptions") or [])
+            if str((p.get("exercise") or {}).get("id")) == eid and only_block in (None, bi)
+        ]
+        if not hits:
+            return f"{where}: exercise id {eid!r} is not in this workout. Present: {_exercise_outline(blocks)}."
+        if len(hits) > 1:
+            return (
+                f"{where}: exercise id {eid!r} is in blocks {[bi for bi, _ in hits]}; "
+                "pass `block` (0-based) to pick one."
+            )
+        bi, pi = hits[0]
+        prescriptions = blocks[bi]["prescriptions"]
+        if change.get("remove"):
+            del prescriptions[pi]
+            if not prescriptions:
+                emptied.append(blocks[bi])
+            continue
+        if "sets" not in change and "notes" not in change:
+            return f"{where} needs sets, notes or remove."
+        prescription = prescriptions[pi]
+        if "sets" in change:
+            title = prescription["exercise"].get("title")
+            if any(s.get("isComplete") for s in prescription.get("sets") or []):
+                return f"{where}: {title} already has completed sets; its sets cannot be replaced."
+            one = {eid: {"title": title}}
+            invalid = _validate_blocks([{"exercises": [{"id": eid, "sets": change["sets"]}]}], one)
+            if invalid:
+                return f"{where}: {invalid}"
+            built = _build_prescription({"id": eid, "sets": change["sets"]}, one)
+            prescription["parameters"] = built["parameters"]
+            prescription["sets"] = built["sets"]
+        if "notes" in change:
+            prescription["coachNotes"] = change["notes"]
+    blocks[:] = [b for b in blocks if not any(b is gone for gone in emptied)]
+    for bi, b in enumerate(blocks):
+        counts = [len(p.get("sets") or []) for p in b.get("prescriptions") or []]
+        if b.get("blockType") in _EQUAL_SET_BLOCKS and len(set(counts)) > 1:
+            return (
+                f"block[{bi}] ({b.get('blockType')}) requires the same number of sets "
+                f"for every exercise (got {counts})."
+            )
+    return None
+
+
+def _blocks_as_input(
+    doc: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    catalogue: dict[str, dict[str, Any]] = {}
+    blocks = []
+    for b in doc.get("blocks") or []:
+        exercises = []
+        for p in b.get("prescriptions") or []:
+            exercise = p.get("exercise") or {}
+            eid = str(exercise.get("id"))
+            catalogue[eid] = {"title": exercise.get("title")}
+            sets = []
+            for s in p.get("sets") or []:
+                values = {}
+                for pv in s.get("parameterValues") or []:
+                    planned = pv.get("prescribedValue")
+                    value = planned if planned not in (None, "") else pv.get("executedValue")
+                    if value not in (None, ""):
+                        values[pv.get("parameter")] = value
+                if values:
+                    sets.append(values)
+            if sets:
+                exercises.append({"id": eid, "notes": p.get("coachNotes"), "sets": sets})
+        if exercises:
+            blocks.append(
+                {
+                    "type": b.get("blockType"),
+                    "title": b.get("title"),
+                    "notes": b.get("coachNotes"),
+                    "exercises": exercises,
+                }
+            )
+    return blocks, catalogue
+
+
+async def tp_copy_strength_workout(
+    workout_id: str, date: str, title: str | None = None
+) -> dict[str, Any]:
+    wid = str(workout_id).strip()
+    if not wid:
+        return _err("VALIDATION_ERROR", "workout_id is required.")
+    target = _iso_date(date)
+    if not target:
+        return _err("VALIDATION_ERROR", "date must be YYYY-MM-DD.")
+    async with TPClient() as client:
+        athlete_id, access, err = await _access(client)
+        if err or not access or not athlete_id:
+            return err or _err("AUTH_INVALID", "No access token available. Re-authenticate.")
+        doc, err = await _workout_call(access, "GET", wid)
+        if err:
+            return err
+        if not doc:
+            return _err("NOT_FOUND", "Strength workout not found.")
+        blocks, catalogue = _blocks_as_input(doc)
+        invalid = _validate_blocks(blocks, catalogue)
+        if invalid:
+            return _err("VALIDATION_ERROR", f"Cannot copy workout {wid}: {invalid}")
+        payload = _build_payload(
+            athlete_id,
+            target,
+            str(title).strip() if title else doc.get("title"),
+            blocks,
+            doc.get("instructions"),
+            catalogue,
+        )
+        saved, err = await _workout_call(access, "POST", "save", payload)
+    if err:
+        return err
+    return {
+        "workout_id": str((saved or {}).get("id")),
+        "copied_from": wid,
+        "date": target,
+        "title": payload["title"],
+        "exercises": _exercise_outline(payload["blocks"]),
+    }
+
+
 async def tp_update_strength_workout(
     workout_id: str,
     blocks: list[dict[str, Any]] | None = None,
@@ -469,6 +662,9 @@ async def tp_update_strength_workout(
     mode: str = "replace",
     mark_complete: bool = False,
     dry_run: bool = False,
+    date: str | None = None,
+    start_time: str | None = None,
+    exercise_edits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Update an existing strength workout in place (blocks, title, instructions).
 
@@ -510,10 +706,31 @@ async def tp_update_strength_workout(
         invalid = _validate_blocks(blocks)
         if invalid:
             return _err("VALIDATION_ERROR", invalid)
-    if blocks is None and title is None and instructions is None and not mark_complete:
+    if blocks is not None and exercise_edits:
+        return _err("VALIDATION_ERROR", "Pass blocks or exercise_edits, not both.")
+    if exercise_edits is not None and not isinstance(exercise_edits, list):
+        return _err("VALIDATION_ERROR", "exercise_edits must be a list.")
+    if date is not None:
+        date = _iso_date(date)
+        if not date:
+            return _err("VALIDATION_ERROR", "date must be YYYY-MM-DD.")
+    if start_time is not None:
+        start_time = _clock_time(start_time)
+        if not start_time:
+            return _err("VALIDATION_ERROR", "start_time must be HH:MM (24-hour).")
+    if (
+        blocks is None
+        and title is None
+        and instructions is None
+        and date is None
+        and start_time is None
+        and not exercise_edits
+        and not mark_complete
+    ):
         return _err(
             "VALIDATION_ERROR",
-            "Nothing to update: provide blocks, title, instructions or mark_complete.",
+            "Nothing to update: provide blocks, exercise_edits, title, instructions, "
+            "date, start_time or mark_complete.",
         )
 
     async with TPClient() as client:
@@ -555,6 +772,18 @@ async def tp_update_strength_workout(
                         doc["blocks"] = new_blocks
                     changed.append(f"blocks ({mode})")
 
+                if exercise_edits:
+                    invalid = _apply_exercise_edits(doc.setdefault("blocks", []), exercise_edits)
+                    if invalid:
+                        return _err("VALIDATION_ERROR", invalid)
+                    changed.append("exercise_edits")
+                if date is not None:
+                    doc["prescribedDate"] = date
+                    changed.append("date")
+                if start_time is not None:
+                    doc["prescribedStartTime"] = start_time
+                    changed.append("start_time")
+
                 if title is not None:
                     doc["title"] = str(title).strip()
                     changed.append("title")
@@ -576,6 +805,8 @@ async def tp_update_strength_workout(
                         "sets_after": doc["snapshot"]["totalSets"],
                         "blocks_before": before.get("totalBlocks"),
                         "blocks_after": doc["snapshot"]["totalBlocks"],
+                        "date": doc.get("prescribedDate"),
+                        "exercises": _exercise_outline(doc.get("blocks") or []),
                     }
 
                 r = await h.post(
@@ -604,6 +835,7 @@ async def tp_update_strength_workout(
         result = {
             "workout_id": returned,
             "title": doc.get("title"),
+            "date": doc.get("prescribedDate"),
             "changed": changed,
             "blocks_before": before.get("totalBlocks"),
             "blocks_after": snap.get("totalBlocks"),
@@ -697,6 +929,7 @@ def _fmt_prescription(p: dict[str, Any]) -> dict[str, Any]:
     ex = p.get("exercise") or {}
     return {
         "exercise": ex.get("title"),
+        "exercise_id": str(ex.get("id")) if ex.get("id") is not None else None,
         "video_url": ex.get("videoUrl"),
         "notes": p.get("coachNotes"),
         "compliance_percent": p.get("compliancePercent"),
@@ -721,6 +954,7 @@ def _fmt_workout_detail(d: dict[str, Any]) -> dict[str, Any]:
     return {
         "workout_id": str(d.get("id")),
         "date": d.get("prescribedDate"),
+        "start_time": d.get("prescribedStartTime"),
         "title": d.get("title"),
         "workout_type": d.get("workoutType"),
         "instructions": d.get("instructions"),
@@ -805,6 +1039,13 @@ async def tp_get_strength_workouts(start_date: str, end_date: str) -> dict[str, 
         }
 
 
+def _response_field(r: httpx.Response, key: str) -> Any:
+    if r.status_code != 200:
+        return None
+    payload = r.json()
+    return payload.get(key) if isinstance(payload, dict) else None
+
+
 async def tp_get_strength_workout(workout_id: str) -> dict[str, Any]:
     """Get a strength workout's full detail: blocks, exercises, sets, weights.
 
@@ -825,9 +1066,14 @@ async def tp_get_strength_workout(workout_id: str) -> dict[str, Any]:
             return err
         try:
             async with httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as h:
-                r = await h.get(
-                    f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{wid}",
-                    headers=_headers(access),
+                r, comments, note = await asyncio.gather(
+                    *(
+                        h.get(
+                            f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{wid}{part}",
+                            headers=_headers(access),
+                        )
+                        for part in ("", "/comments", "/privateWorkoutNote")
+                    )
                 )
         except httpx.TimeoutException:
             return _err("NETWORK_ERROR", "Strength detail timed out.")
@@ -840,7 +1086,11 @@ async def tp_get_strength_workout(workout_id: str) -> dict[str, Any]:
         d = r.json().get("data") or {}
         if not d:
             return _err("NOT_FOUND", "Strength workout not found.")
-        return _fmt_workout_detail(d)
+        return {
+            **_fmt_workout_detail(d),
+            "comments": _response_field(comments, "comments") or [],
+            "private_note": _response_field(note, "note"),
+        }
 
 
 async def tp_delete_strength_workout(workout_id: str) -> dict[str, Any]:

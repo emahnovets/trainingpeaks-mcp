@@ -67,6 +67,7 @@ from tp_mcp.tools.settings import (
     tp_update_speed_zones,
 )
 from tp_mcp.tools.strength import (
+    tp_copy_strength_workout,
     tp_create_strength_workout,
     tp_delete_strength_workout,
     tp_get_strength_summary,
@@ -186,4 +187,5 @@ __all__ = [
     "tp_get_strength_workouts",
     "tp_delete_strength_workout",
     "tp_update_strength_workout",
+    "tp_copy_strength_workout",
 ]
