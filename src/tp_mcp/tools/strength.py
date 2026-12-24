@@ -107,7 +107,6 @@ import logging
 import uuid
 from datetime import date as _date
 from datetime import datetime
-from datetime import time as _time
 from functools import lru_cache
 from typing import Any
 
@@ -654,17 +653,10 @@ def _iso_date(value: Any) -> str | None:
         return None
 
 
-def _clock_time(value: Any) -> str | None:
-    try:
-        return _time.fromisoformat(str(value).strip()).strftime("%H:%M:%S")
-    except ValueError:
-        return None
-
-
 def _exercise_outline(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
-            "block": bi,
+            "block": bi + 1,
             "id": str((p.get("exercise") or {}).get("id")),
             "title": (p.get("exercise") or {}).get("title"),
             "sets": len(p.get("sets") or []),
@@ -686,14 +678,14 @@ def _apply_exercise_edits(blocks: list[dict[str, Any]], edits: list[dict[str, An
             (bi, pi)
             for bi, b in enumerate(blocks)
             for pi, p in enumerate(b.get("prescriptions") or [])
-            if str((p.get("exercise") or {}).get("id")) == eid and only_block in (None, bi)
+            if str((p.get("exercise") or {}).get("id")) == eid and only_block in (None, bi + 1)
         ]
         if not hits:
             return f"{where}: exercise id {eid!r} is not in this workout. Present: {_exercise_outline(blocks)}."
         if len(hits) > 1:
             return (
-                f"{where}: exercise id {eid!r} is in blocks {[bi for bi, _ in hits]}; "
-                "pass `block` (0-based) to pick one."
+                f"{where}: exercise id {eid!r} is in blocks {[bi + 1 for bi, _ in hits]}; "
+                "pass `block` (counted from 1) to pick one."
             )
         bi, pi = hits[0]
         prescriptions = blocks[bi]["prescriptions"]
@@ -723,7 +715,7 @@ def _apply_exercise_edits(blocks: list[dict[str, Any]], edits: list[dict[str, An
         counts = [len(p.get("sets") or []) for p in b.get("prescriptions") or []]
         if b.get("blockType") in _EQUAL_SET_BLOCKS and len(set(counts)) > 1:
             return (
-                f"block[{bi}] ({b.get('blockType')}) requires the same number of sets "
+                f"block {bi + 1} ({b.get('blockType')}) requires the same number of sets "
                 f"for every exercise (got {counts})."
             )
     return None
@@ -817,7 +809,6 @@ async def tp_update_strength_workout(
     mark_complete: bool = False,
     dry_run: bool = False,
     date: str | None = None,
-    start_time: str | None = None,
     exercise_edits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Update an existing strength workout in place (blocks, title, instructions).
@@ -873,23 +864,18 @@ async def tp_update_strength_workout(
         date = _iso_date(date)
         if not date:
             return _err("VALIDATION_ERROR", "date must be YYYY-MM-DD.")
-    if start_time is not None:
-        start_time = _clock_time(start_time)
-        if not start_time:
-            return _err("VALIDATION_ERROR", "start_time must be HH:MM (24-hour).")
     if (
         blocks is None
         and title is None
         and instructions is None
         and date is None
-        and start_time is None
         and not exercise_edits
         and not mark_complete
     ):
         return _err(
             "VALIDATION_ERROR",
             "Nothing to update: provide blocks, exercise_edits, title, instructions, "
-            "date, start_time or mark_complete.",
+            "date or mark_complete.",
         )
 
     async with TPClient() as client:
@@ -944,9 +930,6 @@ async def tp_update_strength_workout(
                 if date is not None:
                     doc["prescribedDate"] = date
                     changed.append("date")
-                if start_time is not None:
-                    doc["prescribedStartTime"] = start_time
-                    changed.append("start_time")
 
                 if title is not None:
                     doc["title"] = str(title).strip()

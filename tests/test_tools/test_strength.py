@@ -1095,8 +1095,9 @@ class TestExerciseEdits:
     def test_same_exercise_in_two_blocks_needs_block(self):
         blocks = _edits_doc()["blocks"]
         blocks[1]["prescriptions"][1]["exercise"]["id"] = "1"
-        assert "pass `block`" in _apply_exercise_edits(blocks, [{"id": "1", "notes": "x"}])
-        assert _apply_exercise_edits(blocks, [{"id": "1", "notes": "x", "block": 1}]) is None
+        err = _apply_exercise_edits(blocks, [{"id": "1", "notes": "x"}])
+        assert "is in blocks [1, 2]" in err and "pass `block`" in err
+        assert _apply_exercise_edits(blocks, [{"id": "1", "notes": "x", "block": 2}]) is None
         assert blocks[1]["prescriptions"][1]["coachNotes"] == "x"
 
     def test_superset_must_keep_equal_sets(self):
@@ -1116,17 +1117,17 @@ class TestExerciseEdits:
 
 class TestUpdateDateAndEdits(TestUpdateStrength):
     @pytest.mark.asyncio
-    async def test_date_and_time_move_keeps_structure(self):
+    async def test_date_move_keeps_structure(self):
         http = _mock_get_then_post(_edits_doc())
-        r = await self._run(http, workout_id="24373159", date="2026-12-26", start_time="07:30")
+        r = await self._run(http, workout_id="24373159", date="2026-12-26")
         body = _posted(http)
-        assert body["prescribedDate"] == "2026-12-26" and body["prescribedStartTime"] == "07:30:00"
+        assert body["prescribedDate"] == "2026-12-26"
         assert [b["id"] for b in body["blocks"]] == ["b0", "b1"]
-        assert r["changed"] == ["date", "start_time"]
+        assert r["changed"] == ["date"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("kwargs", [
-        {"date": "26/12/2026"}, {"start_time": "7am"},
+        {"date": "26/12/2026"},
         {"blocks": _BLOCKS, "exercise_edits": [{"id": "1", "remove": True}]},
     ])
     async def test_bad_input_rejected_before_network(self, kwargs):
@@ -1143,7 +1144,7 @@ class TestUpdateDateAndEdits(TestUpdateStrength):
     async def test_dry_run_echoes_resolved_titles(self):
         http = _mock_get_then_post(_garmin_doc())
         r = await self._run(http, workout_id="24373159", blocks=_BLOCKS, dry_run=True)
-        assert r["exercises"] == [{"block": 0, "id": "1", "title": "Air Squat", "sets": 2}]
+        assert r["exercises"] == [{"block": 1, "id": "1", "title": "Air Squat", "sets": 2}]
 
 
 class TestCopyStrength:

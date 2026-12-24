@@ -52,7 +52,6 @@ from tp_mcp.tools import (
     tp_delete_event,
     tp_delete_group,
     tp_delete_library,
-    tp_delete_library_item,
     tp_delete_note,
     tp_delete_strength_workout,
     tp_delete_workout,
@@ -1162,28 +1161,13 @@ TOOLS = [
     Tool(
         name="tp_delete_library",
         description=(
-            "Permanently delete a library AND every template inside it - irreversible. To remove one "
-            "template use tp_delete_library_item. Schedule anything you want to keep first."
+            "Permanently delete a library AND every template inside it - irreversible, and there is no per- "
+            "template delete. Schedule anything you want to keep first."
         ),
         input_schema={
             "type": "object",
             "properties": {"library_id": {"type": "string"}},
             "required": ["library_id"],
-        },
-    ),
-    Tool(
-        name="tp_delete_library_item",
-        description=(
-            "Permanently delete one workout template from a library - irreversible. "
-            "IDs from tp_get_library_items. Workouts already scheduled from it stay on the calendar."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "library_id": {"type": "string"},
-                "item_id": {"type": "string"},
-            },
-            "required": ["library_id", "item_id"],
         },
     ),
     Tool(
@@ -1395,13 +1379,12 @@ TOOLS = [
                         "Partial edits that leave the other exercises untouched. Each item: "
                         "{id: '<exercise_id from tp_get_strength_workout>', sets?: "
                         "[{<param>: <value>}, ...] (replaces that exercise's sets), notes?: "
-                        "string, remove?: true (drops the exercise), block?: 0-based block "
-                        "index, needed only when the exercise is in several blocks}. "
+                        "string, remove?: true (drops the exercise), block?: block number "
+                        "counted from 1, needed only when the exercise is in several blocks}. "
                         "Cannot be combined with blocks."
                     ),
                 },
                 "date": {"type": "string", "description": "Move the workout to this date, YYYY-MM-DD."},
-                "start_time": {"type": "string", "description": "Planned start time, HH:MM (24-hour)."},
                 "title": {"type": "string", "description": "Optional new title."},
                 "instructions": {"type": "string", "description": "Optional new instructions."},
                 "mode": {
@@ -1690,7 +1673,6 @@ _DESTRUCTIVE_TOOLS = {
     "tp_delete_event",
     "tp_delete_group",
     "tp_delete_library",
-    "tp_delete_library_item",
     "tp_delete_note",
     "tp_delete_strength_workout",
     "tp_delete_workout",
@@ -1962,7 +1944,7 @@ async def _h_update_strength(args):
         mode=args.get("mode", "replace"),
         mark_complete=bool(args.get("mark_complete", False)),
         dry_run=bool(args.get("dry_run", False)),
-        date=args.get("date"), start_time=args.get("start_time"),
+        date=args.get("date"),
         exercise_edits=args.get("exercise_edits"))
 
 @_handler("tp_copy_strength_workout")
@@ -2212,10 +2194,6 @@ async def _h_create_lib(args): return await tp_create_library(name=args["name"])
 
 @_handler("tp_delete_library")
 async def _h_delete_lib(args): return await tp_delete_library(library_id=args["library_id"])
-
-@_handler("tp_delete_library_item")
-async def _h_delete_lib_item(args):
-    return await tp_delete_library_item(library_id=args["library_id"], item_id=args["item_id"])
 
 @_handler("tp_create_library_item")
 async def _h_create_lib_item(args):

@@ -123,7 +123,6 @@ honoured exactly. They update a **threshold** (FTP / LTHR / threshold pace).
 | `tp_get_library_item` | Get full template details including structure |
 | `tp_create_library` | Create a library folder |
 | `tp_delete_library` | Delete a library folder |
-| `tp_delete_library_item` | Delete one template from a library |
 | `tp_create_library_item` | Save a workout template |
 | `tp_update_library_item` | Edit a template |
 | `tp_schedule_library_workout` | Schedule a template to a calendar date, for one athlete or (coach accounts) several at once via `athletes` |
