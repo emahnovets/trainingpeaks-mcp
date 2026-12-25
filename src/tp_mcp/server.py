@@ -60,10 +60,10 @@ from tp_mcp.tools import (
     tp_get_athlete_settings,
     tp_get_atp,
     tp_get_availability,
-    tp_get_custom_exercise,
     tp_get_custom_exercises,
     tp_get_equipment,
     tp_get_events,
+    tp_get_exercise,
     tp_get_exercise_history,
     tp_get_fitness,
     tp_get_focus_event,
@@ -1259,9 +1259,11 @@ TOOLS = [
         description=(
             "Search the strength exercise library by name: built-in exercises plus "
             "the user's custom ones (marked custom: true). Returns exercise IDs to "
-            "use in tp_create_strength_workout, plus each built-in exercise's native "
-            "parameters and a demo video URL. Falls back to the built-in library "
-            "when the live library is unreachable."
+            "use in tp_create_strength_workout, plus each exercise's native "
+            "parameters and a demo video URL. Custom exercises need one request to "
+            "TrainingPeaks; if it fails or takes more than a few seconds the search "
+            "answers from the built-in library alone. include_custom: false skips "
+            "the request and searches offline."
         ),
         input_schema={
             "type": "object",
@@ -1271,6 +1273,13 @@ TOOLS = [
                 "muscle_group": {
                     "type": "string",
                     "description": "Optional muscle-group filter, e.g. 'glute', 'hamstring', 'chest'.",
+                },
+                "include_custom": {
+                    "type": "boolean",
+                    "description": (
+                        "Also search the user's custom exercises (default true). "
+                        "false searches the built-in library only, offline."
+                    ),
                 },
             },
             "required": ["query"],
@@ -1422,8 +1431,9 @@ TOOLS = [
         description=(
             "Copy a strength workout to a new date as a fresh, uncompleted plan: same "
             "blocks, exercises, prescribed sets, notes and instructions. Then adjust "
-            "loads with tp_update_strength_workout exercise_edits. Repeating the call "
-            "creates a duplicate."
+            "loads with tp_update_strength_workout exercise_edits. Sets and exercises "
+            "with no values are not copied and are listed in `skipped`. Repeating the "
+            "call creates a duplicate."
         ),
         input_schema={
             "type": "object",
@@ -1471,10 +1481,10 @@ TOOLS = [
         input_schema={"type": "object", "properties": {}},
     ),
     Tool(
-        name="tp_get_custom_exercise",
+        name="tp_get_exercise",
         description=(
-            "Get one strength exercise by ID: title, instructions, video URL, "
-            "parameters and muscle groups. Works for custom and built-in IDs."
+            "Get one strength exercise by ID, built-in or custom: title, instructions, "
+            "video URL, parameters and muscle groups."
         ),
         input_schema={
             "type": "object",
@@ -1633,7 +1643,7 @@ _ATHLETE_EXEMPT_TOOLS = {
     "tp_get_zone_methods",
     # Offline exercise-library search — not athlete-scoped.
     "tp_search_exercises",
-    "tp_get_custom_exercises", "tp_get_custom_exercise",
+    "tp_get_custom_exercises", "tp_get_exercise",
     "tp_save_custom_exercise", "tp_delete_custom_exercise",
     # Coach-scoped (groups belong to the coach, not a targeted athlete).
     "tp_list_groups", "tp_list_athletes_in_group",
@@ -1915,7 +1925,8 @@ async def _h_analyze(args): return await tp_analyze_workout(workout_id=args["wor
 async def _h_search_exercises(args):
     return await tp_search_exercises(
         query=args.get("query", ""), limit=args.get("limit", 20),
-        muscle_group=args.get("muscle_group"))
+        muscle_group=args.get("muscle_group"),
+        include_custom=bool(args.get("include_custom", True)))
 
 @_handler("tp_create_strength_workout")
 async def _h_create_strength(args):
@@ -1965,9 +1976,9 @@ async def _h_get_exercise_history(args):
 async def _h_get_custom_exercises(args):
     return await tp_get_custom_exercises()
 
-@_handler("tp_get_custom_exercise")
-async def _h_get_custom_exercise(args):
-    return await tp_get_custom_exercise(exercise_id=args["exercise_id"])
+@_handler("tp_get_exercise")
+async def _h_get_exercise(args):
+    return await tp_get_exercise(exercise_id=args["exercise_id"])
 
 @_handler("tp_save_custom_exercise")
 async def _h_save_custom_exercise(args):

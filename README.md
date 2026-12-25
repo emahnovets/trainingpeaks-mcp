@@ -140,7 +140,7 @@ honoured exactly. They update a **threshold** (FTP / LTHR / threshold pace).
 | `tp_delete_strength_workout` | Delete a strength workout by ID |
 | `tp_get_exercise_history` | Recent workouts that used one strength exercise, with prescribed vs executed sets |
 | `tp_get_custom_exercises` | List your own custom strength exercises |
-| `tp_get_custom_exercise` | Get one exercise's detail: instructions, video, parameters, muscle groups |
+| `tp_get_exercise` | Get one exercise's detail: instructions, video, parameters, muscle groups |
 | `tp_save_custom_exercise` | Create a custom strength exercise, or update one by ID (Premium) |
 | `tp_delete_custom_exercise` | Delete a custom strength exercise by ID |
 

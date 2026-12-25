@@ -1,9 +1,11 @@
 """Tests for structured strength workout tools."""
 
+import asyncio
 import re
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from tp_mcp.client.http import APIResponse
@@ -21,8 +23,8 @@ from tp_mcp.tools.strength import (
     tp_create_strength_workout,
     tp_delete_custom_exercise,
     tp_delete_strength_workout,
-    tp_get_custom_exercise,
     tp_get_custom_exercises,
+    tp_get_exercise,
     tp_get_exercise_history,
     tp_get_strength_summary,
     tp_get_strength_workout,
@@ -121,6 +123,33 @@ class TestSearchExercises:
         assert first["parameters"] == ["Reps"]
         assert first["muscle_groups"] == ["Calves"]
         assert "custom" not in second
+
+    @pytest.mark.asyncio
+    async def test_include_custom_false_stays_offline(self):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            r = await tp_search_exercises("air squat", include_custom=False)
+        assert r["exercises"][0]["id"] == "1"
+        mtp.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_new_built_in_exercise_is_found_but_not_marked_custom(self):
+        library = {"data": {"exercises": [
+            {"exerciseId": "999001", "title": "Zercher Carry", "canEdit": False, "searchAttributes": {}}]}}
+        http = _request_http(_resp(200, library), _resp(200, {"data": dict(_CUSTOM, id="999001", canEdit=False)}))
+        r = await _with_api(http, tp_search_exercises, "zercher carry")
+        hit = r["exercises"][0]
+        assert hit["id"] == "999001" and "custom" not in hit and hit["parameters"] == ["Reps"]
+
+    @pytest.mark.asyncio
+    async def test_slow_live_library_falls_back_to_baked(self):
+        async def _never(*args, **kwargs):
+            await asyncio.sleep(60)
+
+        http = AsyncMock()
+        http.request.side_effect = _never
+        with patch("tp_mcp.tools.strength._SEARCH_LIVE_TIMEOUT", 0.05):
+            r = await _with_api(http, tp_search_exercises, "air squat")
+        assert r["exercises"][0]["id"] == "1"
 
     @pytest.mark.asyncio
     async def test_live_failure_falls_back_to_baked(self):
@@ -532,7 +561,7 @@ class TestCustomExercises:
     @pytest.mark.asyncio
     async def test_get(self):
         http = _request_http(_resp(200, {"data": _CUSTOM}))
-        r = await _with_api(http, tp_get_custom_exercise, "655591")
+        r = await _with_api(http, tp_get_exercise, "655591")
         assert r["title"] == "Seated Calf Raise"
         assert r["parameters"] == ["Reps"]
         assert r["custom"] is True
@@ -541,7 +570,7 @@ class TestCustomExercises:
 
     @pytest.mark.asyncio
     async def test_get_not_found(self):
-        r = await _with_api(_request_http(_resp(404, "Could not find exercise")), tp_get_custom_exercise, "9")
+        r = await _with_api(_request_http(_resp(404, "Could not find exercise")), tp_get_exercise, "9")
         assert r["error_code"] == "NOT_FOUND"
 
     @pytest.mark.asyncio
@@ -632,6 +661,36 @@ class TestCustomExercises:
     async def test_delete_not_found(self):
         r = await _with_api(_request_http(_resp(404, "Could not find exercise")), tp_delete_custom_exercise, "9")
         assert r["error_code"] == "NOT_FOUND"
+
+
+class TestIdsStayOutOfThePath:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["../workouts/123", "12/34", "1?x=1", "abc", "", " "])
+    @pytest.mark.parametrize("call", [
+        lambda bad: tp_get_exercise(bad),
+        lambda bad: tp_delete_custom_exercise(bad),
+        lambda bad: tp_get_exercise_history(bad),
+        lambda bad: tp_copy_strength_workout(bad, "2026-12-28"),
+    ])
+    async def test_non_numeric_id_makes_no_call(self, call, bad):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            r = await call(bad)
+        assert r["error_code"] == "VALIDATION_ERROR"
+        mtp.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_save_rejects_a_non_numeric_id(self):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            r = await tp_save_custom_exercise(exercise_id="../workouts/123", title="x")
+        assert r["error_code"] == "VALIDATION_ERROR"
+        mtp.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_history_limit_must_be_a_number(self):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            r = await tp_get_exercise_history("1", limit="ten")
+        assert r["error_code"] == "VALIDATION_ERROR" and "limit" in r["message"]
+        mtp.assert_not_called()
 
 
 class TestExerciseHistory:
@@ -1109,6 +1168,12 @@ class TestExerciseEdits:
         blocks[0]["prescriptions"][0]["sets"][0]["isComplete"] = True
         assert "completed sets" in _apply_exercise_edits(blocks, [{"id": "1", "sets": [{"Reps": 5}]}])
 
+    def test_exercise_with_completed_sets_is_not_removed(self):
+        blocks = _edits_doc()["blocks"]
+        blocks[0]["prescriptions"][0]["sets"][0]["isComplete"] = True
+        assert "cannot be removed" in _apply_exercise_edits(blocks, [{"id": "1", "remove": True}])
+        assert [b["id"] for b in blocks] == ["b0", "b1"]
+
     def test_bad_parameter_and_empty_edit(self):
         blocks = _edits_doc()["blocks"]
         assert "unknown parameter" in _apply_exercise_edits(blocks, [{"id": "1", "sets": [{"Rep": 5}]}])
@@ -1153,7 +1218,8 @@ class TestCopyStrength:
         doc["blocks"][0]["prescriptions"][0]["sets"].append(
             {"id": "extra", "parameterValues": [
                 {"parameter": "Reps", "prescribedValue": None, "executedValue": "4"}]})
-        blocks, catalogue = _blocks_as_input(doc)
+        blocks, catalogue, skipped = _blocks_as_input(doc)
+        assert skipped == []
         assert _validate_blocks(blocks, catalogue) is None
         assert blocks[0]["exercises"][0] == {
             "id": "1", "notes": "deep",
@@ -1176,6 +1242,19 @@ class TestCopyStrength:
         assert [e["title"] for e in r["exercises"]] == ["Air Squat", "Seated Calf Raise", "Hamstring Slide"]
 
     @pytest.mark.asyncio
+    async def test_copy_reports_what_it_left_out(self):
+        source = _edits_doc()
+        source["blocks"][0]["prescriptions"][0]["sets"] = [_set(Reps="5"), {"id": "blank", "parameterValues": []}]
+        source["blocks"][1]["prescriptions"][1]["sets"] = [{"id": "blank", "parameterValues": []}]
+        http = _request_http(_resp(200, {"data": source}), _resp(200, {"data": {"id": 777}}))
+        r = await _with_api(http, tp_copy_strength_workout, "24373159", "2026-12-28")
+        assert r["skipped"] == [
+            {"block": 1, "id": "1", "title": "Air Squat", "sets_without_values": 1, "exercise_left_out": False},
+            {"block": 2, "id": "2", "title": "Hamstring Slide", "sets_without_values": 1, "exercise_left_out": True},
+        ]
+        assert [e["title"] for e in r["exercises"]] == ["Air Squat", "Seated Calf Raise"]
+
+    @pytest.mark.asyncio
     async def test_copy_rejects_bad_date_and_missing_source(self):
         assert (await tp_copy_strength_workout("1", "soon"))["error_code"] == "VALIDATION_ERROR"
         r = await _with_api(_request_http(_resp(404, {})), tp_copy_strength_workout, "1", "2026-12-28")
@@ -1195,6 +1274,22 @@ class TestDetailExtras:
         assert r["blocks"][0]["exercises"][0]["exercise_id"] == "1"
         assert r["comments"] == [{"comment": "felt heavy"}]
         assert r["private_note"] == "12 depth jumps"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [httpx.ReadTimeout("slow"), httpx.ConnectError("down")])
+    async def test_detail_survives_a_network_error_on_the_extras(self, failure):
+        http = AsyncMock()
+        http.get.side_effect = [_resp(200, {"data": _edits_doc()}), failure, failure]
+        r = await _with_api(http, tp_get_strength_workout, "24373159")
+        assert r["blocks"][0]["exercises"][0]["exercise_id"] == "1"
+        assert r["comments"] == [] and r["private_note"] is None
+
+    @pytest.mark.asyncio
+    async def test_detail_still_fails_when_the_workout_itself_times_out(self):
+        http = AsyncMock()
+        http.get.side_effect = [httpx.ReadTimeout("slow"), _resp(200, {}), _resp(200, {})]
+        r = await _with_api(http, tp_get_strength_workout, "24373159")
+        assert r["error_code"] == "NETWORK_ERROR"
 
     @pytest.mark.asyncio
     async def test_detail_survives_missing_note(self):

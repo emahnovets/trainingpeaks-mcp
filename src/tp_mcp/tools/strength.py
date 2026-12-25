@@ -118,6 +118,14 @@ logger = logging.getLogger("tp-mcp")
 
 STRENGTH_API_BASE = "https://api.peakswaresb.com"
 STRENGTH_TIMEOUT = 30.0
+# Covers sign-in and the library fetch, so a search never waits long for the live library.
+_SEARCH_LIVE_TIMEOUT = 5.0
+
+
+def _numeric_id(value: Any) -> str | None:
+    # ids are put into the URL path; digits only keeps `..` and `/` out of it
+    text = str(value if value is not None else "").strip()
+    return text if text.isascii() and text.isdigit() else None
 
 # The full parameter catalogue (per exercise sets). Integer-format ones are
 # whole counts; everything else is decimal. Anything outside this set is
@@ -178,11 +186,13 @@ async def tp_search_exercises(
     query: str,
     limit: int = 20,
     muscle_group: str | None = None,
+    include_custom: bool = True,
 ) -> dict[str, Any]:
     """Search the exercise library by name: built-in plus the user's custom exercises.
 
-    Custom exercises come from the live library and carry `custom: True`; when
-    that call fails the search still answers from the baked catalogue.
+    Custom exercises come from the live library and carry `custom: True`. When
+    that lookup fails or takes longer than a few seconds the search answers
+    from the baked catalogue alone.
 
     Args:
         query: Substring to match against exercise titles (case-insensitive).
@@ -190,6 +200,8 @@ async def tp_search_exercises(
         limit: Max results (1-100).
         muscle_group: Optional filter on primary/secondary muscle group
             (case-insensitive substring, e.g. "glute", "ham").
+        include_custom: False searches the baked catalogue only: offline, with
+            no sign-in and no request.
 
     Returns:
         Dict with `count` and `exercises` (id, title, video_url, muscle_groups,
@@ -202,19 +214,25 @@ async def tp_search_exercises(
         return _err("VALIDATION_ERROR", "Provide a search query or a muscle_group.")
 
     baked = _catalogue()
-    custom: dict[str, dict[str, Any]] = {}
+    live_only: dict[str, dict[str, Any]] = {}
     access = None
-    try:
+
+    async def _from_live() -> tuple[str | None, dict[str, dict[str, Any]]]:
         async with TPClient() as client:
-            _, access, err = await _access(client)
-            if not err and access:
-                live = await _live_exercises(access)
-                custom = {k: v for k, v in live.items() if k not in baked}
-    except Exception:
-        logger.debug("Live exercise library unavailable; searching the baked catalogue only")
+            _, token, err = await _access(client)
+            if err or not token:
+                return None, {}
+            live = await _live_exercises(token)
+            return token, {k: v for k, v in live.items() if k not in baked}
+
+    if include_custom:
+        try:
+            access, live_only = await asyncio.wait_for(_from_live(), _SEARCH_LIVE_TIMEOUT)
+        except Exception:
+            logger.debug("Live exercise library unavailable; searching the baked catalogue only")
 
     out: list[dict[str, Any]] = []
-    for ex in {**custom, **baked}.values():
+    for ex in {**live_only, **baked}.values():
         if q and q not in ex["title"].lower():
             continue
         if mg:
@@ -230,7 +248,7 @@ async def tp_search_exercises(
             "muscle_groups": ex.get("primaryMuscleGroups", []),
             "parameters": [p["parameter"] for p in ex.get("parameters", [])],
         }
-        if ex["id"] in custom:
+        if ex.get("canEdit"):  # only the live library sets it, on the user's own exercises
             hit["custom"] = True
         out.append(hit)
     # Rank exact / prefix matches first for a name query — BEFORE truncating, so
@@ -238,12 +256,19 @@ async def tp_search_exercises(
     if q:
         out.sort(key=lambda e: (e["title"].lower() != q, not e["title"].lower().startswith(q)))
     out = out[:limit]
-    custom_hits = [hit for hit in out if hit.get("custom")]
-    if custom_hits and access:
-        details = await asyncio.gather(
-            *(_exercise_call(access, "GET", f"exercises/{hit['id']}") for hit in custom_hits)
-        )
-        for hit, (detail, _) in zip(custom_hits, details, strict=True):
+    # the library list has no video or parameters for exercises outside the baked catalogue
+    live_hits = [hit for hit in out if hit["id"] in live_only and _numeric_id(hit["id"])]
+    if live_hits and access:
+        try:
+            details = await asyncio.wait_for(
+                asyncio.gather(
+                    *(_exercise_call(access, "GET", f"exercises/{hit['id']}") for hit in live_hits)
+                ),
+                _SEARCH_LIVE_TIMEOUT,
+            )
+        except asyncio.TimeoutError:
+            details = []
+        for hit, (detail, _) in zip(live_hits, details, strict=False):
             if detail:
                 hit["video_url"] = detail.get("videoUrl")
                 hit["parameters"] = [p.get("parameter") for p in detail.get("parameters") or []]
@@ -689,17 +714,21 @@ def _apply_exercise_edits(blocks: list[dict[str, Any]], edits: list[dict[str, An
             )
         bi, pi = hits[0]
         prescriptions = blocks[bi]["prescriptions"]
+        prescription = prescriptions[pi]
+        title = prescription["exercise"].get("title")
+        # replacing or removing completed sets would erase the logged values
+        logged = any(s.get("isComplete") for s in prescription.get("sets") or [])
         if change.get("remove"):
+            if logged:
+                return f"{where}: {title} already has completed sets; it cannot be removed."
             del prescriptions[pi]
             if not prescriptions:
                 emptied.append(blocks[bi])
             continue
         if "sets" not in change and "notes" not in change:
             return f"{where} needs sets, notes or remove."
-        prescription = prescriptions[pi]
         if "sets" in change:
-            title = prescription["exercise"].get("title")
-            if any(s.get("isComplete") for s in prescription.get("sets") or []):
+            if logged:
                 return f"{where}: {title} already has completed sets; its sets cannot be replaced."
             one = {eid: {"title": title}}
             invalid = _validate_blocks([{"exercises": [{"id": eid, "sets": change["sets"]}]}], one)
@@ -723,10 +752,11 @@ def _apply_exercise_edits(blocks: list[dict[str, Any]], edits: list[dict[str, An
 
 def _blocks_as_input(
     doc: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
     catalogue: dict[str, dict[str, Any]] = {}
     blocks = []
-    for b in doc.get("blocks") or []:
+    skipped: list[dict[str, Any]] = []
+    for bi, b in enumerate(doc.get("blocks") or []):
         exercises = []
         for p in b.get("prescriptions") or []:
             exercise = p.get("exercise") or {}
@@ -744,6 +774,17 @@ def _blocks_as_input(
                     sets.append(values)
             if sets:
                 exercises.append({"id": eid, "notes": p.get("coachNotes"), "sets": sets})
+            empty = len(p.get("sets") or []) - len(sets)
+            if empty or not sets:
+                skipped.append(
+                    {
+                        "block": bi + 1,
+                        "id": eid,
+                        "title": exercise.get("title"),
+                        "sets_without_values": empty,
+                        "exercise_left_out": not sets,
+                    }
+                )
         if exercises:
             blocks.append(
                 {
@@ -753,15 +794,15 @@ def _blocks_as_input(
                     "exercises": exercises,
                 }
             )
-    return blocks, catalogue
+    return blocks, catalogue, skipped
 
 
 async def tp_copy_strength_workout(
     workout_id: str, date: str, title: str | None = None
 ) -> dict[str, Any]:
-    wid = str(workout_id).strip()
+    wid = _numeric_id(workout_id)
     if not wid:
-        return _err("VALIDATION_ERROR", "workout_id is required.")
+        return _err("VALIDATION_ERROR", "workout_id must be a numeric id.")
     target = _iso_date(date)
     if not target:
         return _err("VALIDATION_ERROR", "date must be YYYY-MM-DD.")
@@ -774,7 +815,7 @@ async def tp_copy_strength_workout(
             return err
         if not doc:
             return _err("NOT_FOUND", "Strength workout not found.")
-        blocks, catalogue = _blocks_as_input(doc)
+        blocks, catalogue, skipped = _blocks_as_input(doc)
         invalid = _validate_blocks(blocks, catalogue)
         if invalid:
             return _err("VALIDATION_ERROR", f"Cannot copy workout {wid}: {invalid}")
@@ -797,6 +838,7 @@ async def tp_copy_strength_workout(
         "date": target,
         "title": payload["title"],
         "exercises": _exercise_outline(payload["blocks"]),
+        "skipped": skipped,
     }
 
 
@@ -1195,10 +1237,13 @@ async def tp_get_strength_workouts(start_date: str, end_date: str) -> dict[str, 
         }
 
 
-def _response_field(r: httpx.Response, key: str) -> Any:
-    if r.status_code != 200:
+def _response_field(r: httpx.Response | None, key: str) -> Any:
+    if r is None or r.status_code != 200:
         return None
-    payload = r.json()
+    try:
+        payload = r.json()
+    except ValueError:
+        return None
     return payload.get(key) if isinstance(payload, dict) else None
 
 
@@ -1222,14 +1267,19 @@ async def tp_get_strength_workout(workout_id: str) -> dict[str, Any]:
             return err
         try:
             async with httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as h:
+                url = f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{wid}"
+
+                async def _extra(part: str) -> httpx.Response | None:
+                    # comments and the note are extras: losing one must not fail the read
+                    try:
+                        return await h.get(url + part, headers=_headers(access))
+                    except httpx.HTTPError:
+                        return None
+
                 r, comments, note = await asyncio.gather(
-                    *(
-                        h.get(
-                            f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/{wid}{part}",
-                            headers=_headers(access),
-                        )
-                        for part in ("", "/comments", "/privateWorkoutNote")
-                    )
+                    h.get(url, headers=_headers(access)),
+                    _extra("/comments"),
+                    _extra("/privateWorkoutNote"),
                 )
         except httpx.TimeoutException:
             return _err("NETWORK_ERROR", "Strength detail timed out.")
@@ -1323,10 +1373,10 @@ async def tp_get_custom_exercises() -> dict[str, Any]:
     return {"count": len(own), "exercises": own}
 
 
-async def tp_get_custom_exercise(exercise_id: str) -> dict[str, Any]:
-    eid = str(exercise_id).strip()
+async def tp_get_exercise(exercise_id: str) -> dict[str, Any]:
+    eid = _numeric_id(exercise_id)
     if not eid:
-        return _err("VALIDATION_ERROR", "exercise_id is required.")
+        return _err("VALIDATION_ERROR", "exercise_id must be a numeric id.")
     async with TPClient() as client:
         _, access, err = await _access(client)
         if err or not access:
@@ -1346,6 +1396,8 @@ async def tp_save_custom_exercise(
     primary_muscle_groups: list[str] | None = None,
 ) -> dict[str, Any]:
     eid = str(exercise_id or "").strip()
+    if eid and not _numeric_id(eid):
+        return _err("VALIDATION_ERROR", "exercise_id must be a numeric id.")
     if title is not None:
         title = str(title).strip()
     if title == "" or (not eid and title is None):
@@ -1412,9 +1464,9 @@ async def tp_save_custom_exercise(
 
 
 async def tp_delete_custom_exercise(exercise_id: str) -> dict[str, Any]:
-    eid = str(exercise_id).strip()
+    eid = _numeric_id(exercise_id)
     if not eid:
-        return _err("VALIDATION_ERROR", "exercise_id is required.")
+        return _err("VALIDATION_ERROR", "exercise_id must be a numeric id.")
     async with TPClient() as client:
         _, access, err = await _access(client)
         if err or not access:
@@ -1426,10 +1478,13 @@ async def tp_delete_custom_exercise(exercise_id: str) -> dict[str, Any]:
 
 
 async def tp_get_exercise_history(exercise_id: str, limit: int = 10) -> dict[str, Any]:
-    eid = str(exercise_id).strip()
+    eid = _numeric_id(exercise_id)
     if not eid:
-        return _err("VALIDATION_ERROR", "exercise_id is required.")
-    limit = max(1, min(int(limit or 10), 50))
+        return _err("VALIDATION_ERROR", "exercise_id must be a numeric id.")
+    try:
+        limit = max(1, min(int(limit or 10), 50))
+    except (TypeError, ValueError):
+        return _err("VALIDATION_ERROR", "limit must be a whole number.")
     async with TPClient() as client:
         athlete_id, access, err = await _access(client)
         if err or not access:
